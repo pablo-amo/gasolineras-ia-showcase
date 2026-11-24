@@ -1,0 +1,446 @@
+{
+  "name": "Leer precios de distribuidores desde el correo (muestra)",
+  "nodes": [
+    {
+      "parameters": {
+        "mailbox": "INBOX",
+        "postProcessAction": "read",
+        "format": "resolved",
+        "dataPropertyAttachmentsPrefixName": "attachment_",
+        "options": {}
+      },
+      "name": "Cuando llegue un correo",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "id": "a1",
+      "credentials": {
+        "imap": {
+          "id": "",
+          "name": "Buzón de precios"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Se queda solo con los correos de distribuidores y averigua de qué gasolinera son\n// por el alias del buzón: precios+ALIAS@... → ALIAS.\n// La lista de gasolineras y sus alias viene de Supabase (nodo \"Leer gasolineras\", columna alias_correo).\nconst CLIENTES = Object.fromEntries(\n  $('Leer gasolineras')\n    .all()\n    .filter((g) => g.json.alias_correo)\n    .map((g) => [String(g.json.alias_correo).toLowerCase(), { id: g.json.id, nombre: g.json.nombre }])\n);\n// Si un correo llega sin alias (+algo) y solo hay una gasolinera, es de esa\nconst UNICA = Object.keys(CLIENTES).length === 1 ? Object.keys(CLIENTES)[0] : null;\n// En producción aquí van las marcas reales de los distribuidores\nconst DISTRIBUIDOR = /\\bdistribuidor ?[a-e]\\b/i;\n\nconst salida = [];\nfor (const item of $('Cuando llegue un correo').all()) {\n  const j = item.json;\n  const cabeceras = JSON.stringify([j.to, j.cc, j.headers, j['delivered-to']]);\n  const alias = (cabeceras.match(/\\+([a-z0-9_-]+)@/i) || [])[1];\n  const cliente = CLIENTES[(alias || UNICA || '').toLowerCase()];\n  // Se usa la versión con formato (HTML) si la hay: algunos distribuidores no ponen la tabla de precios en la de texto\n  const html = String(j.html || '');\n  const deHtml = html\n    .replace(/<(style|script|head)[\\s\\S]*?<\\/\\1>/gi, ' ')\n    .replace(/<\\/(tr|p|div|h\\d|li)>|<br\\s*\\/?>/gi, '\\n')\n    .replace(/<\\/t[dh]>/gi, ' | ')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&nbsp;/gi, ' ')\n    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))\n    .replace(/&#(\\d+);/g, (_, d) => String.fromCodePoint(Number(d)))\n    .replace(/&(euro|sup3|ordm|ordf|[aeiouAEIOU]acute|[nN]tilde|uuml|quot|lt|gt|amp);/g, (_, e) =>\n      ({ euro: '€', sup3: '³', ordm: 'º', ordf: 'ª', ntilde: 'ñ', Ntilde: 'Ñ', uuml: 'ü', quot: '\"', lt: '<', gt: '>', amp: '&' })[e] ??\n      e[0] + '́' // vocal + tilde (normalize las junta)\n    )\n    .normalize('NFC');\n  const texto = (deHtml.trim() ? deHtml : String(j.text || '')).replace(/[ \\t]+/g, ' ').replace(/ *\\n[ |\\n]*/g, '\\n').trim();\n  const remitente = j.from?.text || JSON.stringify(j.from || '');\n  const adjuntos = Object.values(item.binary || {}).map((b) => b.fileName || '').join(' ');\n  const todo = [remitente, j.subject, texto, adjuntos].join(' ');\n  if (!cliente || !DISTRIBUIDOR.test(todo)) continue; // no es de un distribuidor o alias desconocido: se ignora\n  salida.push({\n    json: { gasolinera: cliente.id, cliente: cliente.nombre, asunto: j.subject || '', remitente, texto: texto.slice(0, 30000) },\n    binary: item.binary,\n  });\n}\nreturn salida;\n"
+      },
+      "name": "Solo correos de distribuidores",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "id": "a2"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "name": "Uno a uno",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        440,
+        0
+      ],
+      "id": "a3"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepara la petición a Claude con el texto del correo y sus adjuntos (PDF o imágenes).\nconst MODELO = 'claude-haiku-5-5'; // más barato; si un correo se lee mal, probar 'claude-sonnet-5-5'\nconst item = $input.first();\nconst contenido = [];\nlet imagenes = 0;\n\nfor (const clave of Object.keys(item.binary || {})) {\n  const b = item.binary[clave];\n  let tipo = (b.mimeType || '').toLowerCase();\n  if (tipo === 'image/jpg') tipo = 'image/jpeg';\n  const buffer = await this.helpers.getBinaryDataBuffer(0, clave);\n  if (tipo === 'application/pdf') {\n    contenido.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: buffer.toString('base64') } });\n  } else if (['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(tipo) && buffer.length > 20000 && imagenes < 5) {\n    // las imágenes pequeñas suelen ser logos: no se mandan para no gastar\n    imagenes++;\n    contenido.push({ type: 'image', source: { type: 'base64', media_type: tipo, data: buffer.toString('base64') } });\n  }\n}\nconst j = item.json;\ncontenido.push({ type: 'text', text: `Remitente: ${j.remitente}\\nAsunto: ${j.asunto}\\n\\nTexto del correo:\\n${j.texto || '(vacío)'}` });\ncontenido.push({ type: 'text', text: 'Extrae los precios siguiendo las reglas. Responde SOLO con el JSON.' });\n\nconst sistema = `Eres un asistente que lee correos de precios de distribuidores de combustible para una gasolinera de España (cliente: ${j.cliente}).\nDevuelve SOLO un objeto JSON, sin texto antes ni después, con esta forma:\n{\n  \"distribuidor\": \"Distribuidor A\" | \"Distribuidor B\" | \"Distribuidor C\" | \"Distribuidor D\" | \"Distribuidor E\" | \"desconocido\",\n  \"fecha\": \"AAAA-MM-DD\",\n  \"valido_desde\": \"AAAA-MM-DD HH:MM\" o null,\n  \"valido_hasta\": \"AAAA-MM-DD HH:MM\" o null,\n  \"pedido_hasta\": \"HH:MM\" o null,\n  \"productos\": [\n    { \"producto\": \"Gasóleo A\" | \"Gasolina 95\", \"nombre_en_correo\": \"texto tal cual\", \"precio_1000l\": número, \"incluye_impuesto_especial\": true | false | null }\n  ],\n  \"descuento_pronto_pago_1000l\": { \"Gasóleo A\": número o null, \"Gasolina 95\": número o null },\n  \"avisos\": [\"frases cortas en español sobre cualquier duda\"]\n}\n\nReglas:\n- Distribuidor: identifícalo por el remitente, el logo o la firma (en producción aquí van las marcas reales y sus nombres antiguos). La gasolinera que recibe el correo es el CLIENTE, nunca el distribuidor.\n- Solo la terminal de carga de esta gasolinera (\"Terminal Demo\"). Ignora los precios de otras terminales.\n- Solo dos productos: \"Gasóleo A\" y \"Gasolina 95\". Ignora gasóleo B, gasóleo C, gasolina 98, \"Super\", fuel y cualquier otro.\n  - Gasóleo A: \"GASOLEO A\", \"Gas A\", \"Go.A\". Si hay variante aditivada o premium, devuelve SOLO la más barata.\n  - Gasolina 95: \"G 95\", \"G95\", \"Gasolina 95\", \"GASOLINA SIN PLOMO\" (sin la palabra Super). Si hay normal y aditivada, devuelve SOLO la más barata.\n- Precios en € por 1.000 litros (€/m³), sin IVA. Convierte el formato español a número: \"1.328,8\" → 1328.8; \"1344.32\" → 1344.32. Si un precio es 0 o no aparece, no incluyas ese producto.\n- Impuesto especial: si el distribuidor da dos precios (sin IIEE y con IIEE), devuelve el CON impuesto e incluye_impuesto_especial = true. Si dice \"IIEE incluidos\", true. Si dice claramente que no lo incluye, false. Si no lo dice, null.\n- fecha: el día al que corresponden los precios (asunto, \"Fecha\", \"Precios enviados el…\", \"Vigencia…\"). valido_desde / valido_hasta: la vigencia si la indica. pedido_hasta: la hora límite para pedir ESE día (si distingue lunes-jueves y viernes, usa la del día de la semana de la fecha).\n- Descuento por pronto pago en €/m³ si aparece.\n- Los correos pueden venir reenviados: el distribuidor es quien manda los precios originalmente, no quien reenvía.\n- Si algo no se lee bien o es raro (por ejemplo un precio muy distinto de lo normal), añádelo a \"avisos\". No inventes datos.`;\n\nreturn [{ json: { meta: { gasolinera: j.gasolinera, cliente: j.cliente, asunto: j.asunto }, body: { model: MODELO, max_tokens: 8000, output_config: { effort: 'low' }, system: sistema, messages: [{ role: 'user', content: contenido }] } } }];\n"
+      },
+      "name": "Preparar petición a Claude",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        100
+      ],
+      "id": "a4"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "anthropicApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "a5",
+      "name": "Leer con Claude",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        100
+      ],
+      "credentials": {
+        "anthropicApi": {
+          "id": "",
+          "name": "Anthropic"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Lee la respuesta de Claude, comprueba los datos y prepara una fila por producto para Supabase.\n// Si algo falla, devuelve un solo aviso (_error) que va directo a Telegram.\nconst meta = $('Preparar petición a Claude').first().json.meta;\nconst GASOLINERA = meta.gasolinera;\ntry {\n  const IMPUESTO_ESPECIAL = { 'Gasóleo A': 379, 'Gasolina 95': 473 }; // €/1.000 L (aprox.), solo si el precio no lo lleva\n  const VALIDOS = ['Distribuidor A', 'Distribuidor B', 'Distribuidor C', 'Distribuidor D', 'Distribuidor E'];\n\n  const r = $input.first().json;\n  if (r.error) throw new Error('Claude no ha respondido (' + (r.error.message || JSON.stringify(r.error)).slice(0, 150) + ')');\n  const texto = (r.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\\n');\n  const m = texto.match(/\\{[\\s\\S]*\\}/);\n  if (!m) throw new Error(r.stop_reason === 'max_tokens' ? 'Claude se ha quedado sin espacio para responder (max_tokens). Sube max_tokens en \"Preparar petición a Claude\".' : 'Claude no ha devuelto datos: ' + texto.slice(0, 200));\n  const d = JSON.parse(m[0]);\n  // Normaliza variantes como \"distribuidor a\" o \"DISTRIBUIDOR A, S.A.\"\n  const letra = (String(d.distribuidor || '').match(/distribuidor ?([a-e])\\b/i) || [])[1];\n  if (letra) d.distribuidor = 'Distribuidor ' + letra.toUpperCase();\n\n  if (!VALIDOS.includes(d.distribuidor)) throw new Error('No sé de qué distribuidor es este correo (' + d.distribuidor + ').');\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(d.fecha || '')) throw new Error('No encuentro la fecha de los precios.');\n\n  const avisos = [...(d.avisos || [])];\n  const filas = [];\n  for (const p of d.productos || []) {\n    if (!['Gasóleo A', 'Gasolina 95'].includes(p.producto)) continue;\n    let precio = Number(p.precio_1000l);\n    if (!(precio > 0)) continue;\n    if (p.incluye_impuesto_especial === false) {\n      precio += IMPUESTO_ESPECIAL[p.producto];\n      avisos.push(`${p.producto}: venía sin impuesto especial, le he sumado ${IMPUESTO_ESPECIAL[p.producto]} €/m³.`);\n    }\n    if (precio < 1000 || precio > 2200) avisos.push(`${p.producto}: ${precio} €/m³ parece un precio raro. Revísalo.`);\n    const fila = { p_gasolinera: GASOLINERA, p_distribuidor: d.distribuidor, p_fecha: d.fecha, p_producto: p.producto, p_precio_1000l: Math.round(precio * 100) / 100 };\n    if (d.valido_desde) fila.p_valido_desde = d.valido_desde;\n    if (d.valido_hasta) fila.p_valido_hasta = d.valido_hasta;\n    if (d.pedido_hasta) fila.p_pedido_hasta = d.pedido_hasta;\n    filas.push({ json: { ...fila, _nombre_en_correo: p.nombre_en_correo, _avisos: avisos, _descuento: d.descuento_pronto_pago_1000l || {} } });\n  }\n  if (filas.length === 0) throw new Error(`No he encontrado precios de gasóleo A ni gasolina 95 en el correo de ${d.distribuidor}.`);\n  filas.forEach((f) => (f.json._avisos = avisos));\n  return filas.map((f) => ({ json: { ...f.json, _error: false } }));\n} catch (e) {\n  const limpio = (t) => String(t || '').replace(/[_*`\\[\\]]/g, ' ');\n  return [{ json: { _error: true, texto: `❌ *No he podido leer un correo de precios* (${limpio(meta.cliente)})\\nAsunto: ${limpio(meta.asunto)}\\nMotivo: ${limpio(e.message)}\\n\\nRevisa el correo y, si hace falta, súbelo con el formulario.` } }];\n}\n"
+      },
+      "name": "Interpretar respuesta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        100
+      ],
+      "id": "a6"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json._error }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "name": "¿Precios correctos?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        100
+      ],
+      "id": "a7"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://TU-PROYECTO.supabase.co/rest/v1/rpc/guardar_precio_distribuidor",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "supabaseApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify(Object.fromEntries(Object.entries($json).filter(([k]) => k.startsWith('p_')))) }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "id": "a8",
+      "name": "Guardar en Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        0
+      ],
+      "credentials": {
+        "supabaseApi": {
+          "id": "",
+          "name": "Supabase"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Resumen para Telegram de lo que se ha guardado.\nconst filas = $('Interpretar respuesta').all().map((i) => i.json);\nconst fmt = (n) => Number(n).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 });\nconst f0 = filas[0];\nconst limpio = (t) => String(t || '').replace(/[_*`\\[\\]]/g, ' ');\nconst fecha = f0.p_fecha.split('-').reverse().join('/');\nconst cliente = $('Preparar petición a Claude').first().json.meta.cliente;\nconst lineas = [`📩 *Precios de ${f0.p_distribuidor}* (${fecha}) · ${limpio(cliente)}`];\nfor (const f of filas) {\n  const dto = f._descuento?.[f.p_producto];\n  lineas.push(`• ${f.p_producto}: *${fmt(f.p_precio_1000l)} €/m³*` + (dto ? ` (pronto pago −${fmt(dto)})` : '') + ` _(${limpio(f._nombre_en_correo)})_`);\n}\nif (f0.p_pedido_hasta) lineas.push(`⏰ Pedidos hasta las ${f0.p_pedido_hasta}`);\nif (f0._avisos.length) lineas.push('', '⚠️ ' + f0._avisos.map(limpio).join('\\n⚠️ '));\nlineas.push('', '💾 Guardado en la app');\nreturn [{ json: { texto: lineas.join('\\n') } }];\n"
+      },
+      "name": "Preparar mensaje",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        0
+      ],
+      "id": "a9"
+    },
+    {
+      "parameters": {
+        "chatId": "TU_CHAT_ID",
+        "text": "={{ $json.texto }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "a10",
+      "name": "Avisar por Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1980,
+        100
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Telegram"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://TU-PROYECTO.supabase.co/rest/v1/gasolineras",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "supabaseApi",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "select",
+              "value": "id,nombre,alias_correo"
+            },
+            {
+              "name": "alias_correo",
+              "value": "not.is.null"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Leer gasolineras",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        200
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "supabaseApi": {
+          "id": "",
+          "name": "Supabase"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://TU-PROYECTO.supabase.co/functions/v1/avisar-precio",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "supabaseApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ gasolinera_id: $('Interpretar respuesta').first().json.p_gasolinera, distribuidor: $('Interpretar respuesta').first().json.p_distribuidor, fecha: $('Interpretar respuesta').first().json.p_fecha }) }}",
+        "options": {}
+      },
+      "name": "Avisar a los móviles",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        100
+      ],
+      "credentials": {
+        "supabaseApi": {
+          "id": "",
+          "name": "Supabase"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    }
+  ],
+  "connections": {
+    "Cuando llegue un correo": {
+      "main": [
+        [
+          {
+            "node": "Leer gasolineras",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Solo correos de distribuidores": {
+      "main": [
+        [
+          {
+            "node": "Uno a uno",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Uno a uno": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Preparar petición a Claude",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar petición a Claude": {
+      "main": [
+        [
+          {
+            "node": "Leer con Claude",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Leer con Claude": {
+      "main": [
+        [
+          {
+            "node": "Interpretar respuesta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Interpretar respuesta": {
+      "main": [
+        [
+          {
+            "node": "¿Precios correctos?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Precios correctos?": {
+      "main": [
+        [
+          {
+            "node": "Guardar en Supabase",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Avisar por Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guardar en Supabase": {
+      "main": [
+        [
+          {
+            "node": "Preparar mensaje",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar mensaje": {
+      "main": [
+        [
+          {
+            "node": "Avisar por Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Avisar por Telegram": {
+      "main": [
+        [
+          {
+            "node": "Avisar a los móviles",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Leer gasolineras": {
+      "main": [
+        [
+          {
+            "node": "Solo correos de distribuidores",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Avisar a los móviles": {
+      "main": [
+        [
+          {
+            "node": "Uno a uno",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Madrid"
+  },
+  "pinData": {}
+}
