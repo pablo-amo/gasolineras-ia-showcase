@@ -1,112 +1,112 @@
-# Gasolineras IA · compra y venta de combustible con Claude
+# Fuel Station AI · fuel purchasing and sales with Claude
 
-> **English summary.** A mobile-first web app (PWA) that a fuel station uses every day to control fuel purchases, sales, stock and margin. AI does the boring data entry: Claude reads the daily price emails (HTML and PDF) from 5 fuel suppliers and returns structured JSON, and it reads photos of hand-written shift sheets and delivery notes. A human always reviews before anything is saved. Stack: React + Vite, Supabase (PostgreSQL with multi-tenant Row Level Security, Edge Functions in Deno), n8n on a self-hosted server, Claude API, Web Push and Telegram. In use at a fuel station in Cuenca (Spain). The real app is private (it is a product with customer data); this repository is a clean showcase with selected, anonymised code.
+**A mobile-first web app (PWA) that a fuel station uses every day to control fuel purchases, sales, stock and margin, with AI doing the tedious data entry.** In use at a fuel station in Cuenca (Spain).
+
+> The real app is private (it is a product with customer data). This repository is a clean showcase with selected, anonymised code.
 
 ---
 
-## El problema
+## The problem
 
-Una gasolinera pequeña compra un camión de unos 33.000 litros cada pocos días. Cada mañana le llegan los precios de **5 distribuidores**, cada uno con su formato (tabla en el correo, PDF adjunto, foto...), con o sin impuesto especial, con descuentos por pronto pago y con hora límite para pedir. Comparar a mano lleva tiempo y es fácil equivocarse.
+A small fuel station buys a ~33,000-litre truck every few days. Every morning it receives prices from **5 suppliers**, each in its own format (a table in the email body, an attached PDF, a photo…), with or without excise duty, with early-payment discounts and an order cut-off time. Comparing them by hand is slow and error-prone.
 
-Además, al cerrar cada día hay que apuntar litros vendidos, cambios de precio y camiones recibidos, y con eso saber el **stock**, lo **facturado** y el **margen real**. Normalmente se hace en papel y en hojas de cálculo.
+On top of that, at the end of each day staff must record litres sold, price changes and deliveries received, and from that work out **stock**, **revenue** and **real margin**. This is usually done on paper and in spreadsheets.
 
-## Qué hace la app
+## What the app does
 
-- **Precios de hoy:** junta los precios de los 5 distribuidores en una tabla, marca el más barato de cada producto y propone el pedido (lo que cabe en los tanques), respetando reglas como "a este distribuidor hay que comprarle todo junto".
-- **Cerrar el día:** el personal de pista apunta los litros vendidos y el importe del datáfono; la app avisa si no cuadra o si un número parece raro.
-- **Stock y avisos:** stock de cada producto = inicial + comprado − vendido, corregido con mediciones reales. Aviso en el móvil cuando baja del mínimo o cuando, al ritmo de venta, faltan pocos días para llegar a él.
-- **Resumen para el dueño:** margen, litros y facturado por día, semana, mes, trimestre y año, con gráficas y comparación con el periodo anterior.
-- **Competencia:** precios diarios de las gasolineras cercanas (datos abiertos del Ministerio) y nuestra posición.
-- **Perfiles:** pista (solo cerrar el día y cambiar precio), encargado y jefe. Entrada con nombre + PIN en el móvil compartido de la tienda.
-- **Varias gasolineras en la misma app:** cada cliente es una fila de configuración; la seguridad de la base de datos (RLS) hace que cada uno vea solo lo suyo.
+- **Today's prices:** collects the 5 suppliers' prices in one table, highlights the cheapest for each product and proposes the order (what fits in the tanks), respecting rules such as "this supplier must be bought from as a single order".
+- **Daily closing:** forecourt staff enter the litres sold and the card-terminal total; the app warns if it doesn't add up or if a number looks wrong.
+- **Stock and alerts:** stock per product = opening + purchased − sold, corrected with real tank readings. Push alert when stock falls below the minimum, or when at the current sales rate it will reach it in a few days.
+- **Owner dashboard:** margin, litres and revenue by day, week, month, quarter and year, with charts and comparison with the previous period.
+- **Competition:** daily prices of nearby stations (Spanish Ministry open data) and our position.
+- **Roles:** forecourt (daily closing and price changes only), manager and owner. Login with name + PIN on the shop's shared phone.
+- **Multiple stations in one app:** each client is a configuration row; database security (Row Level Security) ensures each one only sees its own data.
 
-<!-- CAPTURAS: pon aquí 3-4 capturas del móvil (Precios de hoy, Cerrar el día, Resumen) -->
-> 📸 _Hueco para capturas de pantalla._
-
-<!-- VÍDEO: enlace a un vídeo corto (1-2 min) enseñando la app -->
-> 🎬 _Hueco para un vídeo de demostración._
-
-## Arquitectura
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Movil["📱 PWA (React + Vite)"]
-        UI[Pantallas por perfil<br/>pista · encargado · jefe]
+    subgraph Mobile["📱 PWA (React + Vite)"]
+        UI[Screens by role<br/>forecourt · manager · owner]
     end
 
     subgraph Supabase["Supabase"]
-        DB[(PostgreSQL<br/>RLS por gasolinera)]
+        DB[(PostgreSQL<br/>RLS per station)]
         EF[Edge Functions<br/>Deno]
         RT[Realtime]
     end
 
-    subgraph Servidor["Servidor propio"]
+    subgraph Server["Self-hosted server"]
         N8N[n8n]
     end
 
-    CORREO[📧 Correos de<br/>5 distribuidores] --> N8N
-    MIN[🏛️ API del Ministerio<br/>precios de competencia] --> N8N
-    N8N -- "texto, HTML, PDF" --> CLAUDE[🤖 Claude API<br/>salida JSON estructurada]
+    MAIL[📧 Emails from<br/>5 suppliers] --> N8N
+    MIN[🏛️ Ministry API<br/>competitor prices] --> N8N
+    N8N -- "text, HTML, PDF" --> CLAUDE[🤖 Claude API<br/>structured JSON output]
     CLAUDE --> N8N
-    N8N -- "precios validados" --> DB
+    N8N -- "validated prices" --> DB
     N8N --> TG[💬 Telegram]
-    N8N -- "llama" --> EF
+    N8N -- "calls" --> EF
 
-    UI -- "consultas con sesión" --> DB
-    UI -- "foto del parte o albarán" --> EF
-    EF -- "imagen" --> CLAUDE
-    EF --> PUSH[🔔 Avisos push]
+    UI -- "authenticated queries" --> DB
+    UI -- "photo of shift sheet or delivery note" --> EF
+    EF -- "image" --> CLAUDE
+    EF --> PUSH[🔔 Push alerts]
     DB --> RT --> UI
 ```
 
-## Cómo se usa la IA
+## How AI is used
 
-La IA se usa para **quitar trabajo de teclear**, no para decidir. Siempre hay una persona o una validación por código antes de guardar.
+AI is used to **remove typing work, not to make decisions**. A person or a code validation always checks before anything is saved.
 
-1. **Correos de precios (en producción).** n8n recibe cada correo, convierte el HTML a texto (algunos distribuidores solo ponen la tabla en la versión HTML), añade los PDF o imágenes adjuntos y pide a Claude un **JSON con un formato fijo**: distribuidor, fecha, vigencia, hora límite de pedido, precio de cada producto en €/1.000 L, si incluye impuesto especial y descuento por pronto pago. Después un nodo de código **comprueba** el resultado (distribuidor conocido, fecha válida, precio en un rango razonable, suma el impuesto si no venía) y solo entonces lo guarda. Si algo falla, avisa por Telegram con el motivo. → [`ejemplos/n8n/leer-precios-correo.json`](ejemplos/n8n/leer-precios-correo.json)
-2. **Fotos de partes de turno y albaranes (prototipo).** Una Edge Function manda la foto a Claude con un **JSON Schema estricto** (`output_config.format`), construido con los productos y distribuidores de esa gasolinera. La app rellena el formulario con lo leído y la persona revisa y pulsa "Sí, guardar". Las dudas de lectura (algo tachado, ilegible) vuelven en un campo `dudas`. → [`ejemplos/supabase/functions/leer-foto/index.ts`](ejemplos/supabase/functions/leer-foto/index.ts)
+1. **Supplier price emails (in production).** n8n receives each email, converts the HTML to text (some suppliers only put the table in the HTML version), attaches any PDFs or images and asks Claude for a **JSON with a fixed schema**: supplier, date, validity, order cut-off time, price per product in €/1,000 L, whether excise duty is included, and early-payment discount. A code node then **validates** the result (known supplier, valid date, price within a reasonable range, adds excise duty if missing) and only then saves it. If anything fails, it sends a Telegram alert with the reason. → [`ejemplos/n8n/leer-precios-correo.json`](ejemplos/n8n/leer-precios-correo.json)
+2. **Photos of hand-written shift sheets and delivery notes (prototype).** An Edge Function sends the photo to Claude with a **strict JSON Schema** (`output_config.format`) built from that station's products and suppliers. The app pre-fills the form with what was read; the user reviews and taps "Yes, save". Reading doubts (crossed-out or illegible items) come back in a `dudas` (doubts) field. → [`ejemplos/supabase/functions/leer-foto/index.ts`](ejemplos/supabase/functions/leer-foto/index.ts)
 
-Decisiones de diseño:
-- Modelo pequeño y barato para los correos (son repetitivos) y modelo grande para fotos manuscritas.
-- Las listas de productos y distribuidores salen de la base de datos de cada cliente, no van fijas en el prompt.
-- El modelo nunca escribe en la base de datos: devuelve datos, el código valida y la persona confirma.
+Design decisions:
+- Small, cheap model for the emails (they are repetitive) and a larger model for hand-written photos.
+- Product and supplier lists come from each client's database, not hard-coded in the prompt.
+- The model never writes to the database: it returns data, code validates it and a person confirms.
 
-## Cifras (honestas)
+## Figures (honest)
 
-- **5 distribuidores** comparados cada día de forma automática.
-- La diferencia típica entre el más barato y el más caro es de **5,5 a 8 céntimos por litro**: en una cisterna de 33.000 L son **unos 1.800-2.600 €** de diferencia por pedido.
-- **En uso** en una estación de servicio en Cuenca.
-- La **lectura de fotos** es un **prototipo** probado con partes y albaranes reales; todavía no está en producción.
+- **5 suppliers** compared automatically every day.
+- The typical gap between the cheapest and the most expensive supplier is **5.5–8 cents per litre**: on a 33,000 L truck that is **about €1,800–2,600 per order**.
+- **In use** at a fuel station in Cuenca, Spain.
+- **Photo reading** is a **prototype** tested with real shift sheets and delivery notes; not yet in production.
 
 ## Stack
 
-| Capa | Tecnología |
+| Layer | Technology |
 |---|---|
-| App | React + Vite, PWA instalable, Web Push |
-| Datos | Supabase: PostgreSQL, Row Level Security multi-cliente, funciones SQL, Realtime |
+| App | React + Vite, installable PWA, Web Push |
+| Data | Supabase: PostgreSQL, multi-tenant Row Level Security, SQL functions, Realtime |
 | Backend | Supabase Edge Functions (Deno, TypeScript) |
-| Automatización | n8n autoalojado (Docker) en un servidor propio, copias de seguridad diarias |
-| IA | Claude API (Anthropic): salida estructurada JSON, lectura de PDF e imágenes |
-| Avisos | Telegram y notificaciones push |
-| Publicación | GitHub + Netlify (rama de pruebas y producción) |
+| Automation | Self-hosted n8n (Docker) with daily backups |
+| AI | Claude API (Anthropic): structured JSON output, PDF and image reading |
+| Alerts | Telegram and push notifications |
+| Deployment | GitHub + Netlify (staging and production branches) |
 
-## Qué hay en este repositorio
+## What's in this repository
 
 ```
 ejemplos/
 ├── supabase/
-│   ├── esquema.sql                    # tablas, RLS por gasolinera y cálculo de margen por coste medio ponderado
-│   └── functions/leer-foto/index.ts   # Edge Function: foto → Claude → JSON validado
+│   ├── esquema.sql                    # tables, RLS per station and weighted-average-cost margin calculation
+│   └── functions/leer-foto/index.ts   # Edge Function: photo → Claude → validated JSON
 └── n8n/
-    └── leer-precios-correo.json       # flujo: correo → Claude → validación → Supabase + Telegram
+    └── leer-precios-correo.json       # workflow: email → Claude → validation → Supabase + Telegram
 ```
 
-Son piezas **adaptadas y anonimizadas** de la app real: sin claves, sin direcciones de servidores y con nombres inventados ("Distribuidor A..E", "Gasolinera Demo"). No es la app completa ni está pensado para ejecutarse tal cual.
+These are **adapted and anonymised** pieces of the real app: no keys, no server addresses and invented names ("Distribuidor A..E", "Gasolinera Demo"). It is not the complete app and is not meant to run as-is. Code comments are in Spanish.
 
-## Cómo se hizo
+## How it was built
 
-La app está desarrollada con **Claude Code**. Mi papel ha sido el de responsable de producto y del negocio: definir los requisitos con el día a día real de la gasolinera, fijar las reglas de negocio (base de comparación sin IVA y con impuesto especial, coste medio ponderado, portes y pronto pago, reglas de compra por distribuidor), decidir la arquitectura (Supabase con RLS multi-cliente, n8n en servidor propio, validación humana de todo lo que lee la IA), y probar cada parte con datos reales antes de ponerla en uso.
+The app was developed with **Claude Code**. My role was product and business owner: defining requirements from the station's real day-to-day operations, setting the business rules (comparison basis excluding VAT and including excise duty, weighted average cost, freight and early-payment terms, per-supplier purchasing rules), deciding the architecture (Supabase with multi-tenant RLS, self-hosted n8n, human validation of everything the AI reads), and testing each part with real data before putting it into use.
 
 ---
 
-© Pablo Amo. Código publicado solo como muestra; no se concede licencia de uso.
+### Resumen en español
+
+App web (PWA) que una gasolinera de Cuenca usa a diario para controlar compras, ventas, stock y margen del combustible. Claude lee los correos de precios de 5 distribuidores y las fotos de los partes manuscritos y devuelve JSON estructurado; el código valida y una persona confirma antes de guardar nada. La diferencia típica entre distribuidores es de 5,5 a 8 céntimos por litro: unos 1.800–2.600 € por camión de 33.000 L. La app real es privada; este repositorio es un escaparate con código seleccionado y anonimizado.
+
+© Pablo Amo Ruiz-Capillas. Code published as a showcase only; no licence to use is granted.
